@@ -1,6 +1,9 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
+#include <string_view>
 #include <type_traits>
 
 #include <ATen/core/Tensor.h>
@@ -42,6 +45,7 @@
 #include <ATen/ops/_fused_sdp_choice_native.h>
 #include <ATen/ops/_masked_softmax.h>
 #include <ATen/ops/_native_multi_head_attention_native.h>
+#include <ATen/ops/_safe_softmax.h>
 #include <ATen/ops/scaled_dot_product_attention_native.h>
 #include <ATen/ops/_scaled_dot_product_efficient_attention.h>
 #include <ATen/ops/_scaled_dot_product_efficient_attention_native.h>
@@ -51,6 +55,8 @@
 #include <ATen/ops/_transform_bias_rescale_qkv.h>
 #include <ATen/ops/_triton_multi_head_attention_native.h>
 #include <ATen/ops/_triton_scaled_dot_attention.h>
+#include <ATen/ops/baddbmm.h>
+#include <ATen/ops/bmm.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/empty_strided.h>
 #include <ATen/ops/empty_like.h>
@@ -58,6 +64,7 @@
 #include <ATen/ops/narrow_native.h>
 #include <ATen/ops/scalar_tensor.h>
 #include <ATen/ops/scaled_dot_product_attention.h>
+#include <ATen/ops/softmax.h>
 #include <ATen/ops/split_native.h>
 #include <ATen/ops/zeros.h>
 #endif
@@ -1331,6 +1338,81 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt, Tensor, Ten
   return at::_cudnn_attention_forward(query, key, value, attn_bias, std::nullopt, std::nullopt, max_seqlen_batch_q, max_seqlen_batch_k, compute_logsumexp, dropout_p, is_causal, return_debug_mask, scale, std::nullopt, std::nullopt);
 }
 
+#ifdef USE_ROCM
+namespace {
+
+// gfx120x has no FP32 matrix instructions. The FP32 kernels of AOTriton use small
+// tiles there, and are up to 14x slower than GEMM and softmax if the heads are large.
+bool prefer_gemm_for_fp32_attention(
+    const Tensor& query,
+    const Tensor& key,
+    bool compute_log_sumexp,
+    double dropout_p,
+    bool is_causal) {
+  // Below these sizes, the launch overhead of the additional kernels dominates.
+  constexpr int64_t min_head_dim = 64;
+  constexpr int64_t min_scores = 1LL << 18;
+  if (query.scalar_type() != kFloat || compute_log_sumexp || dropout_p != 0.0 ||
+      is_causal || key.size(1) != query.size(1)) {
+    return false;
+  }
+  const std::string_view arch(at::cuda::getCurrentDeviceProperties()->gcnArchName);
+  return arch.starts_with("gfx120") && query.size(-1) >= min_head_dim &&
+      query.size(0) * query.size(1) * query.size(2) * key.size(2) >= min_scores;
+}
+
+// Computes slices of the query, so that the attention scores need at most
+// max_scores elements (or one row per head) instead of the full matrix.
+Tensor gemm_attention(
+    const Tensor& query,
+    const Tensor& key,
+    const Tensor& value,
+    const std::optional<Tensor>& attn_bias,
+    std::optional<double> scale) {
+  constexpr int64_t max_scores = 1LL << 24;
+  const auto batch = query.size(0);
+  const auto heads = query.size(1);
+  const auto L = query.size(2);
+  const auto S = key.size(2);
+  const auto E = query.size(3);
+  const auto scale_factor = scale.value_or(1.0 / std::sqrt(static_cast<double>(E)));
+
+  const auto q = query.reshape({batch * heads, L, E});
+  const auto k_t = key.reshape({batch * heads, S, E}).transpose(1, 2);
+  const auto v = value.reshape({batch * heads, S, value.size(3)});
+  auto output = at::empty({batch * heads, L, value.size(3)}, query.options());
+
+  const auto rows = std::clamp<int64_t>(max_scores / (batch * heads * S), 1, L);
+  for (int64_t start = 0; start < L; start += rows) {
+    const auto n = std::min(rows, L - start);
+    const auto q_slice = q.narrow(1, start, n);
+    Tensor scores;
+    if (attn_bias.has_value()) {
+      scores = at::baddbmm(
+          attn_bias->narrow(2, start, n)
+              .expand({batch, heads, n, S})
+              .reshape({batch * heads, n, S}),
+          q_slice,
+          k_t,
+          /*beta=*/1,
+          /*alpha=*/scale_factor);
+    } else {
+      scores = at::empty({batch * heads, n, S}, query.options());
+      scores.baddbmm_(q_slice, k_t, /*beta=*/0, /*alpha=*/scale_factor);
+    }
+    auto output_slice = output.narrow(1, start, n);
+    // Rows can only be masked completely if there is a mask.
+    at::bmm_out(
+        output_slice,
+        attn_bias.has_value() ? at::_safe_softmax(scores, -1) : at::softmax(scores, -1),
+        v);
+  }
+  return output.view({batch, heads, L, value.size(3)});
+}
+
+} // namespace
+#endif // USE_ROCM
+
 std::tuple<Tensor, Tensor, Tensor, Tensor> _scaled_dot_product_efficient_attention_cuda(
     const Tensor& query,
     const Tensor& key,
@@ -1343,6 +1425,14 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> _scaled_dot_product_efficient_attenti
   // Used for tracking usage statistics
   C10_LOG_API_USAGE_ONCE("torch.sdpa.mem_efficient_attention");
 #ifdef USE_ROCM
+  if (prefer_gemm_for_fp32_attention(query, key, compute_log_sumexp, dropout_p, is_causal)) {
+    const auto long_options = at::TensorOptions(kLong).device(query.device());
+    return std::make_tuple(
+        gemm_attention(query, key, value, attn_bias, scale),
+        at::empty({query.size(0), query.size(1), 0}, query.options()),
+        at::zeros({}, long_options),
+        at::zeros({}, long_options));
+  }
   // Only CK still relies on this; AOTriton chunks its own launch grid.
   constexpr int64_t MAX_BATCH_SIZE = (1LL << 16) - 1;
   int64_t batch_size = query.size(0);

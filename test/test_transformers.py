@@ -2408,6 +2408,47 @@ class TestSDPAFailureModes(NNTestCase):
                 self.assertRaises(RuntimeError, lambda: torch.nn.functional.scaled_dot_product_attention(
                     q, k, v, None, 0.0, is_causal=True))
 
+    # gfx120x computes large FP32 heads with GEMM and softmax on slices of the query. The shapes are below and
+    # at the smallest number of scores (2 ** 18) for this, and above the largest one for a single slice (2 ** 24).
+    @onlyCUDA
+    @unittest.skipIf(not TEST_WITH_ROCM, "Only ROCm has a separate path for FP32")
+    @parametrize("mask_type", [None, "bool", "float", "bool_row"])
+    @parametrize(
+        "shape",
+        [
+            (1, 1, 512, 511, 64, 64),
+            (1, 1, 512, 512, 64, 64),
+            (2, 4, 512, 128, 128, 96),
+            (3, 2, 77, 1024, 320, 320),
+            (1, 1, 4500, 4500, 64, 64),
+        ],
+        name_fn=lambda shape: "x".join(map(str, shape)),
+    )
+    def test_mem_eff_attention_fp32_large_heads(self, device, shape, mask_type):
+        batch, heads, L, S, head_dim, value_dim = shape
+        # Not contiguous, as after the usual view and transpose
+        query, key, value = (
+            torch.randn(batch, seq_len, heads, dim, device=device).transpose(1, 2)
+            for seq_len, dim in ((L, head_dim), (S, head_dim), (S, value_dim))
+        )
+        mask = None
+        if mask_type == "bool":
+            mask = torch.rand(batch, 1, L, S, device=device) > 0.3
+            mask[:, :, 3] = False  # the output of a completely masked row is zero
+        elif mask_type == "float":
+            mask = torch.randn(L, S, device=device)
+        elif mask_type == "bool_row":
+            mask = torch.rand(batch, 1, 1, S, device=device) > 0.3
+
+        for scale in (None, 0.05):
+            with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION]):
+                actual = F.scaled_dot_product_attention(query, key, value, mask, scale=scale)
+            with sdpa_kernel(backends=[SDPBackend.MATH]):
+                double_mask = mask.double() if mask_type == "float" else mask
+                expected = F.scaled_dot_product_attention(
+                    query.double(), key.double(), value.double(), double_mask, scale=scale)
+            self.assertEqual(actual, expected.float(), atol=2e-5, rtol=2e-5)
+
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
     def test_mem_eff_attention_fail_with_batch_size_geq_65536(self, device):
